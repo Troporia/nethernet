@@ -73,6 +73,7 @@ enum Command {
         reason: RejectReason,
     },
     SetServerData(Box<ServerData>),
+    SetHostServerData(String, Option<Box<ServerData>>),
     SetTokenTrust(Option<TokenTrust>),
     Address(u64, oneshot::Sender<Option<SocketAddr>>),
     Player(u64, oneshot::Sender<Option<Arc<PlayerInfo>>>),
@@ -145,6 +146,15 @@ impl HttpSignalingServer {
         let _ = self
             .commands
             .send(Command::SetServerData(Box::new(server_data)));
+    }
+
+    /// Serves `server_data` to status requests for `host` (a name or a `*.` wildcard) in place
+    /// of the data set with [`Self::set_server_data`]; `None` goes back to that.
+    pub fn set_host_server_data(&self, host: impl Into<String>, server_data: Option<ServerData>) {
+        let _ = self.commands.send(Command::SetHostServerData(
+            host.into(),
+            server_data.map(Box::new),
+        ));
     }
 
     /// Replaces how later offers are authenticated; `None` skips validation.
@@ -272,6 +282,9 @@ impl HttpSignalingServer {
                             addresses.remove(&connection_id);
                             players.remove(&connection_id);
                             hosts.remove(&connection_id);
+                        }
+                        Some(Command::SetHostServerData(host, data)) => {
+                            let _ = signaler.handle(HttpSignalerInput::SetHostServerData { host, data });
                         }
                         Some(Command::SetServerData(data)) => {
                             let _ = signaler.handle(HttpSignalerInput::SetServerData(data));

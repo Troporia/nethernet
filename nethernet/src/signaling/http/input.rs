@@ -54,6 +54,14 @@ pub enum HttpSignalerInput {
 
     SetServerData(Box<ServerData>),
 
+    /// Serves `data` to status requests whose `Host` is `host` instead of the data set with
+    /// `SetServerData`; `None` stops. `host` is a name (`play.example.com`) or a wildcard
+    /// (`*.example.com`, any subdomain); the port and case of the request's `Host` are ignored.
+    SetHostServerData {
+        host: String,
+        data: Option<Box<ServerData>>,
+    },
+
     /// Replaces how later offers are authenticated; `None` skips validation.
     SetTokenTrust(Option<TokenTrust>),
 

@@ -43,6 +43,7 @@ pub struct HttpSignaler {
     per_address: HashMap<IpAddr, usize>,
     pending: HashMap<u64, Pending>,
     server_data: Option<ServerData>,
+    host_server_data: HashMap<String, ServerData>,
 
     output: VecDeque<HttpSignalerOutput>,
 }
@@ -66,6 +67,13 @@ impl Sans for HttpSignaler {
                 reason,
             } => self.reject(connection_id, reason)?,
             HttpSignalerInput::SetServerData(data) => self.server_data = Some(*data),
+            HttpSignalerInput::SetHostServerData { host, data } => {
+                let host = host.to_ascii_lowercase();
+                match data {
+                    Some(data) => self.host_server_data.insert(host, *data),
+                    None => self.host_server_data.remove(&host),
+                };
+            }
             HttpSignalerInput::SetTokenTrust(trust) => self.config.token_trust = trust,
             HttpSignalerInput::Closed(connection) => self.closed(connection),
             HttpSignalerInput::Update(now) => self.handle_update(now)?,
@@ -86,6 +94,7 @@ impl HttpSignaler {
             per_address: HashMap::new(),
             pending: HashMap::new(),
             server_data: None,
+            host_server_data: HashMap::new(),
             output: VecDeque::new(),
         }
     }
@@ -191,12 +200,34 @@ impl HttpSignaler {
             return self.respond(connection, StatusCode::METHOD_NOT_ALLOWED, keep_alive);
         }
 
-        let Some(data) = self.server_data.as_ref().filter(|_| self.config.serve_motd) else {
+        let data = self.server_data_for(request).or(self.server_data.as_ref());
+        let Some(data) = data.filter(|_| self.config.serve_motd) else {
             return self.respond(connection, StatusCode::NOT_FOUND, keep_alive);
         };
 
         let body = data.to_json();
         self.respond_with(connection, body, "application/json", keep_alive)
+    }
+
+    /// The data set for the request's `Host`: an exact name first, then the longest wildcard.
+    fn server_data_for(&self, request: &Request<String>) -> Option<&ServerData> {
+        if self.host_server_data.is_empty() {
+            return None;
+        }
+        let host = request.headers().get(HOST)?.to_str().ok()?;
+        let name = host_name(host);
+        if let Some(data) = self.host_server_data.get(&name) {
+            return Some(data);
+        }
+        self.host_server_data
+            .iter()
+            .filter_map(|(pattern, data)| {
+                let suffix = pattern.strip_prefix('*')?;
+                (name.len() > suffix.len() && name.ends_with(suffix))
+                    .then_some((suffix.len(), data))
+            })
+            .max_by_key(|(len, _)| *len)
+            .map(|(_, data)| data)
     }
 
     fn join(
@@ -401,6 +432,15 @@ fn systemtime(now: Instant) -> std::time::SystemTime {
     std::time::SystemTime::now() - elapsed
 }
 
+/// A `Host` header's name: lowercase, without the port or a trailing dot.
+fn host_name(host: &str) -> String {
+    let name = match host.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(rest),
+        None => host.rsplit_once(':').map_or(host, |(name, _)| name),
+    };
+    name.trim_end_matches('.').to_ascii_lowercase()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -493,6 +533,46 @@ mod tests {
             "{\"name\":\"Server\",\"protocol\":0,\"version\":\"\",\"level\":\"World\",\
              \"players\":1,\"maxPlayers\":8,\"gameType\":0}"
         );
+    }
+
+    fn status_for(signaler: &mut HttpSignaler, host: &str) -> String {
+        connect(signaler, 7, "127.0.0.1:1000");
+        let mut request = request(Method::GET, "/v1/join", "");
+        request.headers_mut().insert(HOST, host.parse().unwrap());
+        send(signaler, 7, request);
+        let HttpSignalerOutput::Response { response, .. } = next(signaler) else {
+            panic!("expected a response");
+        };
+        response.body().clone()
+    }
+
+    #[test]
+    fn a_host_with_its_own_data_is_answered_with_it() {
+        let mut signaler = signaler(HttpSignalerConfig::default());
+        for (host, name) in [("test.example.com", "Test"), ("*.dev.example.com", "Dev")] {
+            signaler
+                .handle(HttpSignalerInput::SetHostServerData {
+                    host: host.to_string(),
+                    data: Some(Box::new(ServerData::new(
+                        name.to_string(),
+                        "World".to_string(),
+                    ))),
+                })
+                .unwrap();
+        }
+
+        assert!(status_for(&mut signaler, "TEST.example.com:7551").contains("\"name\":\"Test\""));
+        assert!(status_for(&mut signaler, "a.dev.example.com").contains("\"name\":\"Dev\""));
+        assert!(status_for(&mut signaler, "dev.example.com").contains("\"name\":\"Server\""));
+        assert!(status_for(&mut signaler, "example.com").contains("\"name\":\"Server\""));
+
+        signaler
+            .handle(HttpSignalerInput::SetHostServerData {
+                host: "test.example.com".to_string(),
+                data: None,
+            })
+            .unwrap();
+        assert!(status_for(&mut signaler, "test.example.com").contains("\"name\":\"Server\""));
     }
 
     #[test]
